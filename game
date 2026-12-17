@@ -1,1 +1,1669 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""СЕТЬ-ШУТЕР — минималистичный шутер на Python только со стандартной библиотекой.
 
+Запуск:
+    python net_shooter.py              (Windows)
+    python3 net_shooter.py             (Linux / macOS)
+    python3 net_shooter.py --selftest  (проверка без окна, для отладки)
+
+Как играть:
+    1) Первый игрок нажимает «Создать игру» — игра покажет адрес вида 192.168.1.5:9393.
+    2) Второй игрок на другом компьютере той же сети вводит этот адрес
+       и нажимает «Присоединиться».
+    3) Хост выбирает одну из 5 карт. Управление: WASD — движение, мышь — прицел,
+       ЛКМ/пробел — выстрел, 1–4 или колесо мыши — смена оружия, Esc — пауза,
+       F11 — весь экран. Матч — до 15 побед.
+    4) По карте бродят зомби: каждый выбирает себе жертву и атакует вблизи,
+       а каждые 2 минуты их ряды удваиваются (не больше 24 одновременно).
+    5) На карте лежат бонусы: аптечка полностью лечит, ускорение на 8 секунд
+       разгоняет в полтора раза. После подбора бонус вскоре появляется
+       в другом случайном месте.
+
+Требуется Python 3.8+ с Tkinter (в установщиках Windows и macOS он есть сразу;
+на Linux: sudo apt install python3-tk).
+"""
+
+import json
+import math
+import queue
+import random
+import socket
+import sys
+import threading
+import time
+
+try:
+    import tkinter as tk
+    from tkinter import font as tkfont
+except ImportError:
+    tk = None
+
+# ----------------------------- настройки ------------------------------------
+
+PORT = 9393
+TICK = 1.0 / 30.0
+ARENA_W, ARENA_H = 1280, 720
+PLAYER_R = 16
+PLAYER_SPEED = 230.0
+MAX_HP = 100
+RESPAWN_DELAY = 2.5
+INVULN = 1.2
+WIN_KILLS = 15
+MAX_PLAYERS = 6
+RESET_PAUSE = 5.0
+
+ZOMBIE_R = 13
+ZOMBIE_SPEED = 95.0
+ZOMBIE_DMG = 15
+ZOMBIE_ATK_CD = 1.0
+ZOMBIE_HP = 60
+ZOMBIE_START = 3
+ZOMBIE_DOUBLE = 120.0
+ZOMBIE_CAP = 24
+ZOMBIE_COLOR = "#7dc95e"
+
+BONUS_R = 14
+BONUS_RESPAWN = 15.0
+BONUS_SPEED_MULT = 1.5
+BONUS_SPEED_TIME = 8.0
+BONUS_MED_COLOR = "#ff6b6b"
+BONUS_SPEED_COLOR = "#4fc3f7"
+BONUS_KINDS = ("med", "speed")
+
+PALETTE = ["#37d67a", "#4fc3f7", "#ffb74d", "#f06292", "#ffd54f", "#ba68c8"]
+
+BORDER = [
+    (0, 0, ARENA_W, 20),
+    (0, ARENA_H - 20, ARENA_W, 20),
+    (0, 0, 20, ARENA_H),
+    (ARENA_W - 20, 0, 20, ARENA_H),
+]
+
+MAPS = [
+    {
+        "name": "Арена",
+        "walls": BORDER + [
+            (240, 120, 40, 220),
+            (240, 300, 200, 40),
+            (1000, 380, 40, 220),
+            (840, 380, 200, 40),
+            (600, 80, 80, 40),
+            (600, 600, 80, 40),
+            (160, 560, 40, 140),
+            (1080, 20, 40, 140),
+        ],
+        "spawns": [(80, 80), (1200, 640), (1200, 80), (80, 640), (760, 110), (540, 610)],
+    },
+    {
+        "name": "Коридоры",
+        "walls": BORDER + [
+            (200, 180, 880, 40),
+            (200, 500, 880, 40),
+            (620, 220, 40, 280),
+        ],
+        "spawns": [(80, 80), (1200, 640), (1200, 80), (80, 640), (100, 360), (1180, 360)],
+    },
+    {
+        "name": "Крест",
+        "walls": BORDER + [
+            (600, 140, 80, 440),
+            (320, 320, 640, 80),
+            (140, 100, 140, 40), (140, 100, 40, 140),
+            (1000, 100, 140, 40), (1100, 100, 40, 140),
+            (140, 580, 140, 40), (140, 480, 40, 140),
+            (1000, 580, 140, 40), (1100, 480, 40, 140),
+        ],
+        "spawns": [(70, 70), (1210, 650), (1210, 70), (70, 650), (620, 70), (660, 650)],
+    },
+    {
+        "name": "Комнаты",
+        "walls": BORDER + [
+            (400, 120, 40, 180), (400, 420, 40, 180),
+            (840, 120, 40, 180), (840, 420, 40, 180),
+            (420, 120, 420, 40), (420, 560, 420, 40),
+            (600, 320, 80, 80),
+        ],
+        "spawns": [(80, 80), (1200, 640), (1200, 80), (80, 640), (620, 80), (660, 640)],
+    },
+    {
+        "name": "Блоки",
+        "walls": BORDER + [
+            (260, 160, 100, 100),
+            (920, 160, 100, 100),
+            (260, 460, 100, 100),
+            (920, 460, 100, 100),
+            (590, 320, 100, 80),
+        ],
+        "spawns": [(80, 80), (1200, 640), (1200, 80), (80, 640), (640, 100), (640, 620)],
+    },
+]
+
+WEAPONS = [
+    {"name": "Пистолет", "dmg": 34, "speed": 560.0, "cd": 0.28, "r": 4, "pellets": 1, "spread": 0.0, "life": 2.0},
+    {"name": "Автомат", "dmg": 15, "speed": 640.0, "cd": 0.12, "r": 3, "pellets": 1, "spread": 0.05, "life": 1.2},
+    {"name": "Дробовик", "dmg": 12, "speed": 500.0, "cd": 0.75, "r": 3, "pellets": 6, "spread": 0.14, "life": 0.4},
+    {"name": "Снайперка", "dmg": 80, "speed": 1150.0, "cd": 1.1, "r": 5, "pellets": 1, "spread": 0.0, "life": 2.0},
+]
+
+KEYMAP = {
+    "w": "u", "up": "u", "cyrillic_tse": "u",
+    "s": "d", "down": "d", "cyrillic_yeru": "d",
+    "a": "l", "left": "l", "cyrillic_ef": "l",
+    "d": "r", "right": "r", "cyrillic_ve": "r",
+    "space": "s",
+}
+
+
+def hp_color(frac):
+    if frac > 0.5:
+        return "#37d67a"
+    if frac > 0.25:
+        return "#ffd54f"
+    return "#ff7b7b"
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+    except OSError:
+        ip = "127.0.0.1"
+    finally:
+        s.close()
+    return ip
+
+
+# ----------------------------- симуляция ------------------------------------
+
+def make_player(pid, name, now):
+    return {
+        "id": pid,
+        "name": str(name).strip()[:14] or "Игрок",
+        "x": ARENA_W / 2.0,
+        "y": ARENA_H / 2.0,
+        "a": 0.0,
+        "w": 0,
+        "hp": MAX_HP,
+        "alive": True,
+        "kills": 0,
+        "deaths": 0,
+        "fire_at": 0.0,
+        "respawn_at": 0.0,
+        "invuln_until": now + INVULN,
+        "speed_until": 0.0,
+    }
+
+
+def rect_circle_overlap(cx, cy, r, rx, ry, rw, rh):
+    nx = min(max(cx, rx), rx + rw)
+    ny = min(max(cy, ry), ry + rh)
+    return (cx - nx) ** 2 + (cy - ny) ** 2 < r * r
+
+
+class Sim:
+    """Авторитетная симуляция матча. Время передаётся снаружи (now, dt)."""
+
+    def __init__(self, map_id=0):
+        m = MAPS[map_id] if 0 <= map_id < len(MAPS) else MAPS[0]
+        self.map_id = MAPS.index(m)
+        self.map_name = m["name"]
+        self.walls = m["walls"]
+        self.spawns = m["spawns"]
+        self.players = {}
+        self.bullets = {}
+        self.inputs = {}
+        self.next_id = 1
+        self.next_b = 1
+        self.winner = None
+        self.reset_at = 0.0
+        self.zombies = {}
+        self.next_z = 1
+        self.zombie_wave = 0
+        self.wave_at = None
+        self.bonuses = {kind: {"kind": kind, "x": None, "y": None, "respawn_at": 0.0}
+                        for kind in BONUS_KINDS}
+        self._spawn_bonuses(0.0)
+
+    # --- управление составом ---
+
+    def add_player(self, name, now):
+        pid = self.next_id
+        self.next_id += 1
+        p = make_player(pid, name, now)
+        x, y = self.pick_spawn(pid)
+        p["x"], p["y"] = x, y
+        self.players[pid] = p
+        self.inputs[pid] = {}
+        return pid
+
+    def remove_player(self, pid):
+        self.players.pop(pid, None)
+        self.inputs.pop(pid, None)
+
+    def pick_spawn(self, pid):
+        best = self.spawns[0]
+        best_d = -1.0
+        for sx, sy in self.spawns:
+            d = 1e18
+            for p in self.players.values():
+                if p["id"] != pid and p["alive"]:
+                    d = min(d, (p["x"] - sx) ** 2 + (p["y"] - sy) ** 2)
+            if d > best_d:
+                best_d = d
+                best = (sx, sy)
+        return best
+
+    # --- геометрия ---
+
+    def point_in_wall(self, x, y, r):
+        for rx, ry, rw, rh in self.walls:
+            if rect_circle_overlap(x, y, r, rx, ry, rw, rh):
+                return True
+        return False
+
+    def try_move(self, p, vx, vy, r=PLAYER_R):
+        nx = min(max(p["x"] + vx, r), ARENA_W - r)
+        if not self.point_in_wall(nx, p["y"], r):
+            p["x"] = nx
+        ny = min(max(p["y"] + vy, r), ARENA_H - r)
+        if not self.point_in_wall(p["x"], ny, r):
+            p["y"] = ny
+
+    # --- зомби ---
+
+    def _zombie_spawn_point(self):
+        for _ in range(60):
+            x = random.uniform(60.0, ARENA_W - 60.0)
+            y = random.uniform(60.0, ARENA_H - 60.0)
+            if self.point_in_wall(x, y, ZOMBIE_R):
+                continue
+            if any(
+                p["alive"] and (p["x"] - x) ** 2 + (p["y"] - y) ** 2 < 180.0 ** 2
+                for p in self.players.values()
+            ):
+                continue
+            return x, y
+        return ARENA_W / 2.0, ARENA_H / 2.0
+
+    def _spawn_zombies(self, count, now):
+        for _ in range(max(0, count)):
+            if len(self.zombies) >= ZOMBIE_CAP:
+                return
+            x, y = self._zombie_spawn_point()
+            self.zombies[self.next_z] = {
+                "id": self.next_z,
+                "x": x,
+                "y": y,
+                "hp": ZOMBIE_HP,
+                "target": None,
+                "retarget_at": 0.0,
+                "atk_at": 0.0,
+                "dir": random.uniform(0.0, math.tau),
+                "wander_at": 0.0,
+            }
+            self.next_z += 1
+
+    def _pick_target(self, z):
+        alive = [p for p in self.players.values() if p["alive"]]
+        if not alive:
+            z["target"] = None
+            return
+        near = min(alive, key=lambda p: (p["x"] - z["x"]) ** 2 + (p["y"] - z["y"]) ** 2)
+        # зомби «выбирают» жертву: обычно ближайшую, иногда любую другую
+        z["target"] = near["id"] if random.random() < 0.6 else random.choice(alive)["id"]
+
+    def _step_zombies(self, now, dt):
+        if not self.players:
+            return
+        if self.wave_at is None:
+            self._spawn_zombies(ZOMBIE_START, now)
+            self.wave_at = now + ZOMBIE_DOUBLE
+        elif now >= self.wave_at:
+            self.wave_at = now + ZOMBIE_DOUBLE
+            self.zombie_wave += 1
+            want = min(ZOMBIE_START * (2 ** min(self.zombie_wave, 3)), ZOMBIE_CAP)
+            self._spawn_zombies(want - len(self.zombies), now)
+        for z in self.zombies.values():
+            tp = self.players.get(z["target"]) if z["target"] is not None else None
+            if tp is None or not tp["alive"] or now >= z["retarget_at"]:
+                self._pick_target(z)
+                z["retarget_at"] = now + 4.0
+                tp = self.players.get(z["target"])
+            if tp is not None and tp["alive"]:
+                d2 = (tp["x"] - z["x"]) ** 2 + (tp["y"] - z["y"]) ** 2
+                if d2 > (PLAYER_R + ZOMBIE_R) ** 2:
+                    ang = math.atan2(tp["y"] - z["y"], tp["x"] - z["x"])
+                    z["dir"] = ang
+                    self.try_move(
+                        z,
+                        math.cos(ang) * ZOMBIE_SPEED * dt,
+                        math.sin(ang) * ZOMBIE_SPEED * dt,
+                        ZOMBIE_R,
+                    )
+                if d2 <= (PLAYER_R + ZOMBIE_R + 4) ** 2 and now >= z["atk_at"]:
+                    z["atk_at"] = now + ZOMBIE_ATK_CD
+                    self.damage(tp, None, now, ZOMBIE_DMG)
+            else:
+                if now >= z["wander_at"]:
+                    z["wander_at"] = now + random.uniform(1.0, 3.0)
+                    z["dir"] = random.uniform(0.0, math.tau)
+                self.try_move(
+                    z,
+                    math.cos(z["dir"]) * ZOMBIE_SPEED * 0.5 * dt,
+                    math.sin(z["dir"]) * ZOMBIE_SPEED * 0.5 * dt,
+                    ZOMBIE_R,
+                )
+
+    def bullet_hits_zombie(self, b):
+        for z in self.zombies.values():
+            if (z["x"] - b["x"]) ** 2 + (z["y"] - b["y"]) ** 2 <= (ZOMBIE_R + b["r"]) ** 2:
+                return z
+        return None
+
+    # --- бонусы ---
+
+    def _bonus_spawn_point(self):
+        for _ in range(80):
+            x = random.uniform(60.0, ARENA_W - 60.0)
+            y = random.uniform(60.0, ARENA_H - 60.0)
+            if self.point_in_wall(x, y, PLAYER_R):
+                continue
+            if any(
+                o["x"] is not None and (o["x"] - x) ** 2 + (o["y"] - y) ** 2 < 120.0 ** 2
+                for o in self.bonuses.values()
+            ):
+                continue
+            if any(
+                p["alive"] and (p["x"] - x) ** 2 + (p["y"] - y) ** 2 < 120.0 ** 2
+                for p in self.players.values()
+            ):
+                continue
+            return x, y
+        for _ in range(80):
+            x = random.uniform(40.0, ARENA_W - 40.0)
+            y = random.uniform(40.0, ARENA_H - 40.0)
+            if not self.point_in_wall(x, y, PLAYER_R):
+                return x, y
+        sx, sy = self.spawns[0]
+        return float(sx), float(sy)
+
+    def _spawn_bonuses(self, now):
+        for bn in self.bonuses.values():
+            if bn["x"] is not None or now < bn["respawn_at"]:
+                continue
+            bn["x"], bn["y"] = self._bonus_spawn_point()
+
+    def _step_bonuses(self, now):
+        self._spawn_bonuses(now)
+        for p in self.players.values():
+            if not p["alive"]:
+                continue
+            for bn in self.bonuses.values():
+                if bn["x"] is None:
+                    continue
+                if (p["x"] - bn["x"]) ** 2 + (p["y"] - bn["y"]) ** 2 > (PLAYER_R + BONUS_R) ** 2:
+                    continue
+                bn["x"] = bn["y"] = None
+                bn["respawn_at"] = now + BONUS_RESPAWN
+                if bn["kind"] == "med":
+                    p["hp"] = MAX_HP
+                else:
+                    p["speed_until"] = now + BONUS_SPEED_TIME
+
+    # --- бой ---
+
+    def fire(self, p, now):
+        wi = p["w"] if 0 <= p["w"] < len(WEAPONS) else 0
+        w = WEAPONS[wi]
+        p["fire_at"] = now + w["cd"]
+        for i in range(w["pellets"]):
+            off = w["spread"] * (i - (w["pellets"] - 1) / 2.0)
+            if w["spread"]:
+                off += random.uniform(-w["spread"] * 0.5, w["spread"] * 0.5)
+            ang = p["a"] + off
+            bx = p["x"] + math.cos(ang) * (PLAYER_R + w["r"] + 2)
+            by = p["y"] + math.sin(ang) * (PLAYER_R + w["r"] + 2)
+            if self.point_in_wall(bx, by, w["r"]):
+                continue
+            b = {
+                "id": self.next_b,
+                "owner": p["id"],
+                "x": bx,
+                "y": by,
+                "vx": math.cos(ang) * w["speed"],
+                "vy": math.sin(ang) * w["speed"],
+                "life": w["life"],
+                "r": w["r"],
+                "dmg": w["dmg"],
+                "w": wi,
+            }
+            self.next_b += 1
+            self.bullets[b["id"]] = b
+
+    def bullet_hits_player(self, b):
+        for p in self.players.values():
+            if not p["alive"] or p["id"] == b["owner"]:
+                continue
+            if (p["x"] - b["x"]) ** 2 + (p["y"] - b["y"]) ** 2 <= (PLAYER_R + b["r"]) ** 2:
+                return p
+        return None
+
+    def damage(self, victim, attacker_id, now, dmg):
+        if self.winner:
+            return
+        if now < victim["invuln_until"]:
+            return
+        victim["hp"] -= dmg
+        if victim["hp"] > 0:
+            return
+        victim["hp"] = 0
+        victim["alive"] = False
+        victim["deaths"] += 1
+        victim["respawn_at"] = now + RESPAWN_DELAY
+        attacker = self.players.get(attacker_id)
+        if attacker is not None and attacker["id"] != victim["id"]:
+            attacker["kills"] += 1
+            if attacker["kills"] >= WIN_KILLS:
+                self.winner = attacker["name"]
+                self.reset_at = now + RESET_PAUSE
+                self.bullets.clear()
+
+    def respawn(self, p, now):
+        x, y = self.pick_spawn(p["id"])
+        p["x"], p["y"] = x, y
+        p["hp"] = MAX_HP
+        p["alive"] = True
+        p["fire_at"] = now + 0.3
+        p["invuln_until"] = now + INVULN
+
+    def reset_round(self, now):
+        self.bullets.clear()
+        self.winner = None
+        self.zombies.clear()
+        self.zombie_wave = 0
+        self.wave_at = None
+        for p in self.players.values():
+            p["kills"] = 0
+            p["deaths"] = 0
+            p["hp"] = MAX_HP
+            p["alive"] = True
+        for p in self.players.values():
+            x, y = self.pick_spawn(p["id"])
+            p["x"], p["y"] = x, y
+            p["invuln_until"] = now + INVULN
+
+    # --- шаг и состояние ---
+
+    def step(self, now, dt):
+        if self.winner:
+            if now >= self.reset_at:
+                self.reset_round(now)
+            return
+
+        for p in list(self.players.values()):
+            if not p["alive"] and now >= p["respawn_at"]:
+                self.respawn(p, now)
+
+        self._step_zombies(now, dt)
+        self._step_bonuses(now)
+
+        for p in self.players.values():
+            inp = self.inputs.get(p["id"]) or {}
+            if not p["alive"]:
+                continue
+            wsel = inp.get("w")
+            if isinstance(wsel, int) and 0 <= wsel < len(WEAPONS):
+                p["w"] = wsel
+            p["a"] = inp.get("aim", p["a"])
+            mx = (1 if inp.get("r") else 0) - (1 if inp.get("l") else 0)
+            my = (1 if inp.get("d") else 0) - (1 if inp.get("u") else 0)
+            if mx or my:
+                norm = math.hypot(mx, my)
+                speed = PLAYER_SPEED * (BONUS_SPEED_MULT if now < p["speed_until"] else 1.0)
+                self.try_move(p, mx / norm * speed * dt, my / norm * speed * dt)
+            if inp.get("s") and now >= p["fire_at"]:
+                self.fire(p, now)
+
+        dead_ids = []
+        for b in list(self.bullets.values()):
+            hit = None
+            for _ in range(2):
+                b["x"] += b["vx"] * dt / 2.0
+                b["y"] += b["vy"] * dt / 2.0
+                if self.point_in_wall(b["x"], b["y"], b["r"]):
+                    dead_ids.append(b["id"])
+                    break
+                hit = self.bullet_hits_player(b)
+                if hit is not None:
+                    self.damage(hit, b["owner"], now, b["dmg"])
+                    dead_ids.append(b["id"])
+                    break
+                zhit = self.bullet_hits_zombie(b)
+                if zhit is not None:
+                    zhit["hp"] -= b["dmg"]
+                    dead_ids.append(b["id"])
+                    if zhit["hp"] <= 0:
+                        self.zombies.pop(zhit["id"], None)
+                    break
+            b["life"] -= dt
+            if b["life"] <= 0 and b["id"] not in dead_ids:
+                dead_ids.append(b["id"])
+        for bid in dead_ids:
+            self.bullets.pop(bid, None)
+
+    def snapshot(self, you, now):
+        ps = []
+        for p in self.players.values():
+            if p["alive"]:
+                rin = 0
+                inv = 1 if now < p["invuln_until"] else 0
+            else:
+                rin = round(max(0.0, p["respawn_at"] - now), 1)
+                inv = 0
+            ps.append([
+                p["id"], round(p["x"], 1), round(p["y"], 1), round(p["a"], 2),
+                int(p["hp"]), 1 if p["alive"] else 0,
+                int(p["kills"]), int(p["deaths"]), rin, inv, p["name"],
+                round(max(0.0, p["fire_at"] - now), 2),
+                round(max(0.0, p["speed_until"] - now), 1),
+            ])
+        bs = [[round(b["x"], 1), round(b["y"], 1), b["owner"], b["w"]] for b in self.bullets.values()]
+        zs = [[z["id"], round(z["x"], 1), round(z["y"], 1), int(z["hp"])] for z in self.zombies.values()]
+        bns = [
+            [bn["kind"], round(bn["x"], 1), round(bn["y"], 1)]
+            for bn in self.bonuses.values()
+            if bn["x"] is not None
+        ]
+        return {
+            "t": "s",
+            "you": you,
+            "n": len(self.players),
+            "map": self.map_id,
+            "p": ps,
+            "b": bs,
+            "z": zs,
+            "bn": bns,
+            "znext": int(max(0.0, self.wave_at - now)) if self.wave_at else 0,
+            "winner": self.winner or "",
+            "rin": round(max(0.0, self.reset_at - now), 1) if self.winner else 0,
+        }
+
+
+# ----------------------------- сеть -----------------------------------------
+
+class HostServer:
+    """Принимает игроков и рассылает состояние матча 30 раз в секунду."""
+
+    def __init__(self, port, map_id=0):
+        self.port = port
+        self.sim = Sim(map_id)
+        self.lock = threading.Lock()
+        self.alive = True
+        self.clients = {}
+        self.sock = None
+
+    def start(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.listen(MAX_PLAYERS)
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+        threading.Thread(target=self._game_loop, daemon=True).start()
+
+    def _accept_loop(self):
+        while self.alive:
+            try:
+                conn, _addr = self.sock.accept()
+            except OSError:
+                break
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            threading.Thread(target=self._client_loop, args=(conn,), daemon=True).start()
+
+    def _client_loop(self, conn):
+        pid = None
+        try:
+            f = conn.makefile("rb")
+            for raw in f:
+                if not raw.strip():
+                    continue
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                t = msg.get("t")
+                if t == "n" and pid is None:
+                    name = str(msg.get("name", ""))[:14] or "Игрок"
+                    with self.lock:
+                        if len(self.sim.players) >= MAX_PLAYERS:
+                            conn.sendall((json.dumps({"t": "full"}) + "\n").encode("utf-8"))
+                            return
+                        pid = self.sim.add_player(name, time.time())
+                        self.clients[pid] = conn
+                    conn.sendall((json.dumps({
+                        "t": "w", "you": pid,
+                        "map": self.sim.map_id, "mapn": self.sim.map_name,
+                    }) + "\n").encode("utf-8"))
+                elif t == "i" and pid is not None:
+                    with self.lock:
+                        if pid in self.sim.players:
+                            self.sim.inputs[pid] = msg.get("k", {})
+        except OSError:
+            pass
+        finally:
+            if pid is not None:
+                with self.lock:
+                    self.clients.pop(pid, None)
+                    self.sim.remove_player(pid)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _game_loop(self):
+        while self.alive:
+            started = time.time()
+            with self.lock:
+                self.sim.step(started, TICK)
+                if self.clients:
+                    data = (json.dumps(self.sim.snapshot(None, started)) + "\n").encode("utf-8")
+            if self.clients and self.alive:
+                for conn in list(self.clients.values()):
+                    try:
+                        conn.sendall(data)
+                    except OSError:
+                        pass
+            delay = TICK - (time.time() - started)
+            time.sleep(delay if delay > 0 else 0.001)
+
+    def close(self):
+        self.alive = False
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        for conn in list(self.clients.values()):
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class Client:
+    """Подключается к хосту: отправляет управление, получает состояние."""
+
+    def __init__(self, host, port, name):
+        self.sock = socket.create_connection((host, port), timeout=4.0)
+        self.sock.settimeout(None)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.you = None
+        self.alive = True
+        self.error = ""
+        self.map = 0
+        self.map_name = ""
+        self.inbox = queue.Queue()
+        self._welcome = threading.Event()
+        self._send({"t": "n", "name": name})
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _send(self, obj):
+        self.sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+    def send_input(self, keys):
+        if not self.alive:
+            return
+        try:
+            self._send({"t": "i", "k": keys})
+        except OSError:
+            self.alive = False
+
+    def wait_welcome(self, timeout):
+        self._welcome.wait(timeout)
+        return self.you is not None
+
+    def _reader(self):
+        buf = b""
+        try:
+            while self.alive:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    t = msg.get("t")
+                    if t == "w":
+                        self.you = msg.get("you")
+                        m = msg.get("map")
+                        self.map = m if isinstance(m, int) and 0 <= m < len(MAPS) else 0
+                        self.map_name = str(msg.get("mapn", "")) or MAPS[self.map]["name"]
+                        self._welcome.set()
+                    elif t == "full":
+                        self.error = "Сервер заполнен."
+                        self.alive = False
+                        try:
+                            self.sock.close()
+                        except OSError:
+                            pass
+                        return
+                    elif t == "s":
+                        self.inbox.put(msg)
+        except OSError:
+            pass
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# ----------------------------- интерфейс ------------------------------------
+
+ENTRY_STYLE = {
+    "bg": "#1b2230",
+    "fg": "#e8ecf4",
+    "insertbackground": "#e8ecf4",
+    "relief": "flat",
+    "highlightthickness": 1,
+    "highlightbackground": "#2a3346",
+}
+
+# Снимок состояния: p = [id, x, y, угол, hp, жив(1/0), убийства, смерти,
+#                         секунд до возрождения, защита(1/0), имя,
+#                         перезарядка(с), ускорение(с)]; bn = [вид, x, y]
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("Сеть-шутер — Python")
+        root.configure(bg="#12151c")
+        root.geometry("1020x660")
+        root.minsize(860, 560)
+
+        self.bg = "#12151c"
+        self.fg = "#e8ecf4"
+        self.dim = "#8b93a7"
+        self.accent = "#37d67a"
+        self.accent2 = "#4fc3f7"
+        self.danger = "#ff7b7b"
+
+        self.f_big = tkfont.Font(size=36, weight="bold")
+        self.f_h = tkfont.Font(size=15, weight="bold")
+        self.f_base = tkfont.Font(size=12)
+        self.f_small = tkfont.Font(size=10)
+
+        self.name_var = tk.StringVar(value="Игрок")
+        self.ip_var = tk.StringVar(value=local_ip())
+        self.port_var = tk.StringVar(value=str(PORT))
+        self.map_id = 0
+        self.map_name = MAPS[0]["name"]
+        self.map_buttons = []
+
+        self.net = None
+        self.mode = None
+        self.you = None
+        self.host_addr = ""
+        self.screen = "menu"
+        self.paused = False
+        self.canvas = None
+        self.menu_frame = None
+        self.status_lbl = None
+        self._pause_btns = []
+
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.bind("<F11>", self._toggle_fullscreen)
+        self._build_menu()
+
+    # ----- меню -----
+
+    def _build_menu(self):
+        if self.menu_frame is not None:
+            self.menu_frame.destroy()
+        f = tk.Frame(self.root, bg=self.bg)
+        self.menu_frame = f
+        f.pack(fill="both", expand=True)
+
+        box = tk.Frame(f, bg=self.bg)
+        box.place(relx=0.5, rely=0.45, anchor="center")
+
+        tk.Label(box, text="СЕТЬ-ШУТЕР", font=self.f_big, bg=self.bg, fg=self.fg).pack()
+        tk.Label(
+            box,
+            text="Один файл на Python · 5 карт · 4 оружия · зомби · бонусы · поделитесь адресом",
+            font=self.f_base, bg=self.bg, fg=self.dim,
+        ).pack(pady=(4, 26))
+
+        row1 = tk.Frame(box, bg=self.bg)
+        row1.pack()
+        tk.Label(row1, text="Имя:", font=self.f_base, bg=self.bg, fg=self.dim).pack(side="left", padx=(0, 8))
+        e_name = tk.Entry(row1, textvariable=self.name_var, font=self.f_base, width=22, **ENTRY_STYLE)
+        e_name.configure(highlightcolor=self.accent)
+        e_name.pack(side="left")
+        e_name.focus_set()
+
+        row_m = tk.Frame(box, bg=self.bg)
+        row_m.pack(pady=(18, 0))
+        tk.Label(row_m, text="Карта:", font=self.f_base, bg=self.bg, fg=self.dim).pack(side="left", padx=(0, 8))
+        for i, m in enumerate(MAPS):
+            b = tk.Button(
+                row_m, text=m["name"], font=self.f_small,
+                command=lambda idx=i: self._select_map(idx),
+                relief="flat", bd=0, padx=9, pady=6, cursor="hand2",
+            )
+            b.pack(side="left", padx=2)
+            self.map_buttons.append(b)
+        self._select_map(self.map_id)
+
+        self._button(box, "Создать игру", self._start_host, primary=True).pack(pady=(14, 6), ipadx=14)
+        tk.Label(box, text="— или —", font=self.f_small, bg=self.bg, fg=self.dim).pack(pady=4)
+
+        row2 = tk.Frame(box, bg=self.bg)
+        row2.pack(pady=6)
+        tk.Label(row2, text="Адрес хоста:", font=self.f_base, bg=self.bg, fg=self.dim).pack(side="left", padx=(0, 8))
+        e_ip = tk.Entry(row2, textvariable=self.ip_var, font=self.f_base, width=18, **ENTRY_STYLE)
+        e_ip.configure(highlightcolor=self.accent)
+        e_ip.pack(side="left")
+        tk.Label(row2, text="  порт:", font=self.f_base, bg=self.bg, fg=self.dim).pack(side="left", padx=(10, 8))
+        e_port = tk.Entry(row2, textvariable=self.port_var, font=self.f_base, width=6, **ENTRY_STYLE)
+        e_port.configure(highlightcolor=self.accent)
+        e_port.pack(side="left")
+
+        self._button(box, "Присоединиться", self._start_join).pack(pady=(8, 16), ipadx=14)
+
+        self.status_lbl = tk.Label(box, text="", font=self.f_base, bg=self.bg, fg=self.danger, wraplength=580)
+        self.status_lbl.pack()
+
+        tk.Label(
+            box,
+            text="WASD — движение · мышь — прицел · ЛКМ/пробел — огонь · Esc — пауза · F11 — весь экран",
+            font=self.f_small, bg=self.bg, fg=self.dim,
+        ).pack(pady=(26, 0))
+
+    def _button(self, parent, text, cmd, primary=False):
+        bg = self.accent if primary else "#223047"
+        fg = "#0d1017" if primary else self.fg
+        b = tk.Button(
+            parent, text=text, command=cmd, font=self.f_base,
+            bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+            relief="flat", bd=0, padx=18, pady=9, cursor="hand2",
+        )
+        b.bind("<Enter>", lambda _e: b.configure(bg="#2ee98a" if primary else "#2b3d5c"))
+        b.bind("<Leave>", lambda _e: b.configure(bg=bg))
+        return b
+
+    def _select_map(self, idx):
+        self.map_id = idx if 0 <= idx < len(MAPS) else 0
+        self.map_name = MAPS[self.map_id]["name"]
+        for i, b in enumerate(self.map_buttons):
+            if i == self.map_id:
+                b.configure(bg=self.accent, fg="#0d1017")
+            else:
+                b.configure(bg="#223047", fg=self.fg)
+
+    def _set_status(self, text):
+        if self.status_lbl is not None:
+            self.status_lbl.configure(text=text)
+
+    def _player_name(self):
+        return self.name_var.get().strip()[:14] or "Игрок"
+
+    def _port_value(self):
+        raw = self.port_var.get().strip()
+        try:
+            p = int(raw)
+        except ValueError:
+            return PORT
+        return p if 1 <= p <= 65535 else PORT
+
+    # ----- запуск игры -----
+
+    def _start_host(self):
+        self._set_status("")
+        self._stop_net()
+        port = self._port_value()
+        hs = HostServer(port, self.map_id)
+        try:
+            hs.start()
+        except OSError:
+            self._set_status(
+                "Не удалось занять порт %d — возможно, игра уже запущена. Попробуйте другой порт." % port
+            )
+            return
+        self.net = hs
+        self.mode = "host"
+        with hs.lock:
+            self.you = hs.sim.add_player(self._player_name(), time.time())
+        self.host_addr = "%s:%d" % (local_ip(), port)
+        self._enter_game()
+
+    def _start_join(self):
+        self._set_status("")
+        self._stop_net()
+        ip = self.ip_var.get().strip() or "127.0.0.1"
+        port = self._port_value()
+        try:
+            client = Client(ip, port, self._player_name())
+        except OSError:
+            self._set_status("Не удалось подключиться к %s:%d. Проверьте адрес и порт." % (ip, port))
+            return
+        self.net = client
+        self.mode = "client"
+        self._set_status("Подключение к %s:%d…" % (ip, port))
+        deadline = time.time() + 4.0
+        while time.time() < deadline and client.you is None and client.alive:
+            self.root.update()
+            time.sleep(0.03)
+        if client.you is None:
+            reason = client.error or "Сервер не ответил. Проверьте адрес и порт."
+            self._stop_net()
+            self._set_status(reason)
+            return
+        self.you = client.you
+        self.map_id = client.map if 0 <= client.map < len(MAPS) else 0
+        self.map_name = client.map_name or MAPS[self.map_id]["name"]
+        self.host_addr = ""
+        self._set_status("")
+        self._enter_game()
+
+    # ----- игровой экран -----
+
+    def _enter_game(self):
+        self.screen = "game"
+        self.paused = False
+        self.keys = {"u": 0, "d": 0, "l": 0, "r": 0, "s": 0, "aim": 0.0, "w": 0}
+        self.mouse = (500.0, 320.0)
+        self.own_pos = None
+        self.view = {}
+        self.names = {}
+        self.last_snap = None
+        self.last_send = 0.0
+        self.last_msg_time = time.time()
+        self._pause_btns = []
+
+        self.menu_frame.pack_forget()
+        self.canvas = tk.Canvas(self.root, bg="#0d1017", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+
+        self.root.bind_all("<KeyPress>", self._on_key)
+        self.root.bind_all("<KeyRelease>", self._on_keyup)
+        self.root.bind_all("<Escape>", self._on_escape)
+        self.root.bind_all("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", self._on_wheel)
+        self.canvas.bind("<Button-5>", self._on_wheel)
+
+        self.root.after(30, self._tick)
+
+    def _quit_to_menu(self, status=""):
+        self.screen = "menu"
+        self.paused = False
+        try:
+            self.root.unbind_all("<KeyPress>")
+            self.root.unbind_all("<KeyRelease>")
+            self.root.unbind_all("<Escape>")
+            self.root.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+        if self.canvas is not None:
+            self.canvas.destroy()
+            self.canvas = None
+        self._stop_net()
+        self._build_menu()
+        if status:
+            self._set_status(status)
+
+    def _stop_net(self):
+        net = self.net
+        self.net = None
+        self.mode = None
+        self.you = None
+        if net is not None:
+            try:
+                net.close()
+            except Exception:
+                pass
+
+    # ----- ввод -----
+
+    def _on_key(self, event):
+        k = KEYMAP.get(event.keysym.lower())
+        if k and k in self.keys:
+            self.keys[k] = 1
+            return
+        if event.keysym in ("1", "2", "3", "4"):
+            idx = int(event.keysym) - 1
+            if idx < len(WEAPONS):
+                self.keys["w"] = idx
+
+    def _on_keyup(self, event):
+        k = KEYMAP.get(event.keysym.lower())
+        if k and k in self.keys:
+            self.keys[k] = 0
+
+    def _on_escape(self, _event):
+        if self.screen == "game":
+            self.paused = not self.paused
+
+    def _on_motion(self, event):
+        self.mouse = (float(event.x), float(event.y))
+
+    def _on_press(self, event):
+        if self.paused:
+            for x1, y1, x2, y2, action in self._pause_btns:
+                if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+                    if action == "resume":
+                        self.paused = False
+                    else:
+                        self._quit_to_menu("")
+                    return
+        elif self.screen == "game":
+            self.keys["s"] = 1
+
+    def _on_release(self, _event):
+        if self.screen == "game":
+            self.keys["s"] = 0
+
+    def _on_wheel(self, event):
+        if self.screen != "game":
+            return
+        step = 0
+        num = getattr(event, "num", 0)
+        delta = getattr(event, "delta", 0)
+        if num == 4:
+            step = -1
+        elif num == 5:
+            step = 1
+        elif delta:
+            step = 1 if delta > 0 else -1
+        if step:
+            self.keys["w"] = (self.keys["w"] + step) % len(WEAPONS)
+
+    def _toggle_fullscreen(self, _event=None):
+        try:
+            self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
+        except tk.TclError:
+            pass
+        return "break"
+
+    # ----- главный цикл экрана игры -----
+
+    def _tick(self):
+        if self.screen != "game" or self.canvas is None:
+            return
+        now = time.time()
+
+        if self.mode == "client":
+            if self.net is None or not self.net.alive:
+                self._quit_to_menu("Связь с сервером потеряна.")
+                return
+            self._update_aim()
+            if now - self.last_send >= TICK:
+                self.last_send = now
+                self.net.send_input(dict(self.keys))
+            self._drain_inbox()
+            if now - self.last_msg_time > 4.0:
+                self._quit_to_menu("Связь с сервером потеряна (нет данных).")
+                return
+            snap = self.last_snap
+        else:
+            self._update_aim()
+            host = self.net
+            with host.lock:
+                host.sim.inputs[self.you] = dict(self.keys)
+                snap = host.sim.snapshot(self.you, now)
+
+        if snap is not None:
+            for row in snap["p"]:
+                self.names[row[0]] = row[10]
+                if row[0] == self.you and row[5]:
+                    self.own_pos = (row[1], row[2])
+            self._draw(snap, now)
+
+        if self.paused:
+            cw = max(self.canvas.winfo_width(), 60)
+            ch = max(self.canvas.winfo_height(), 60)
+            self._draw_pause(cw, ch)
+
+        self.root.after(16, self._tick)
+
+    def _drain_inbox(self):
+        net = self.net
+        if net is None:
+            return
+        while True:
+            try:
+                msg = net.inbox.get_nowait()
+            except queue.Empty:
+                break
+            if msg.get("t") == "s":
+                self.last_snap = msg
+                self.last_msg_time = time.time()
+
+    def _update_aim(self):
+        if self.own_pos is None:
+            return
+        scale, ox, oy = self._view_transform()
+        wx = (self.mouse[0] - ox) / scale
+        wy = (self.mouse[1] - oy) / scale
+        self.keys["aim"] = round(math.atan2(wy - self.own_pos[1], wx - self.own_pos[0]), 3)
+
+    def _view_transform(self):
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw < 60 or ch < 60:
+            cw, ch = 1000, 640
+        scale = min(cw / ARENA_W, ch / ARENA_H)
+        ox = (cw - ARENA_W * scale) / 2.0
+        oy = (ch - ARENA_H * scale) / 2.0
+        return scale, ox, oy
+
+    # ----- отрисовка -----
+
+    def _draw(self, snap, now):
+        c = self.canvas
+        cw = max(c.winfo_width(), 60)
+        ch = max(c.winfo_height(), 60)
+        c.delete("all")
+        scale, ox, oy = self._view_transform()
+
+        c.create_rectangle(ox, oy, ox + ARENA_W * scale, oy + ARENA_H * scale,
+                           fill="#161b26", outline="#2a3346")
+        gx = 80
+        while gx < ARENA_W:
+            c.create_line(ox + gx * scale, oy, ox + gx * scale, oy + ARENA_H * scale, fill="#1b2230")
+            gx += 80
+        gy = 80
+        while gy < ARENA_H:
+            c.create_line(ox, oy + gy * scale, ox + ARENA_W * scale, oy + gy * scale, fill="#1b2230")
+            gy += 80
+        mid = self.map_id if 0 <= self.map_id < len(MAPS) else 0
+        for wx, wy, ww, wh in MAPS[mid]["walls"]:
+            c.create_rectangle(ox + wx * scale, oy + wy * scale,
+                               ox + (wx + ww) * scale, oy + (wy + wh) * scale,
+                               fill="#26314a", outline="#3d4b6e")
+
+        for zrow in snap.get("z") or []:
+            zid, zx, zy = zrow[0], zrow[1], zrow[2]
+            zhp = zrow[3] if len(zrow) > 3 else ZOMBIE_HP
+            v = self.view.setdefault(("z", zid), {"x": zx, "y": zy})
+            if abs(v["x"] - zx) > 240 or abs(v["y"] - zy) > 240:
+                v["x"], v["y"] = zx, zy
+            else:
+                v["x"] += (zx - v["x"]) * 0.4
+                v["y"] += (zy - v["y"]) * 0.4
+            sx = ox + v["x"] * scale
+            sy = oy + v["y"] * scale
+            r = ZOMBIE_R * scale
+            c.create_oval(sx - r, sy - r, sx + r, sy + r,
+                          fill="#4e7c3a", outline="#0d1017", width=2)
+            if zhp < ZOMBIE_HP:
+                bw = 26 * scale
+                frac = max(0.0, zhp) / float(ZOMBIE_HP)
+                c.create_rectangle(sx - bw / 2, sy - r - 10, sx + bw / 2, sy - r - 5,
+                                   fill="#0d1017", outline="")
+                if frac > 0:
+                    c.create_rectangle(sx - bw / 2, sy - r - 10,
+                                       sx - bw / 2 + bw * frac, sy - r - 5,
+                                       fill=ZOMBIE_COLOR, outline="")
+
+        for bnrow in snap.get("bn") or []:
+            kind, bx, by = bnrow[0], bnrow[1], bnrow[2]
+            sx = ox + bx * scale
+            sy = oy + by * scale
+            br = BONUS_R * scale
+            if kind == "med":
+                hw = br * 0.85
+                ht = br * 0.24
+                c.create_oval(sx - br, sy - br, sx + br, sy + br,
+                              fill="#e8ecf4", outline=BONUS_MED_COLOR, width=2)
+                c.create_rectangle(sx - hw, sy - ht, sx + hw, sy + ht,
+                                   fill=BONUS_MED_COLOR, outline="")
+                c.create_rectangle(sx - ht, sy - hw, sx + ht, sy + hw,
+                                   fill=BONUS_MED_COLOR, outline="")
+            else:
+                c.create_oval(sx - br, sy - br, sx + br, sy + br,
+                              fill=BONUS_SPEED_COLOR, outline="#0d1017", width=2)
+                c.create_text(sx, sy - 1, text="»", font=self.f_h, fill="#0d1017")
+
+        own = self.you
+        for row in snap["p"]:
+            pid, x, y, ang, hp, alive, _k, _d, rin, inv, name = row[:11]
+            v = self.view.setdefault(pid, {"x": x, "y": y})
+            if abs(v["x"] - x) > 240 or abs(v["y"] - y) > 240:
+                v["x"], v["y"] = x, y
+            else:
+                v["x"] += (x - v["x"]) * 0.4
+                v["y"] += (y - v["y"]) * 0.4
+            sx = ox + v["x"] * scale
+            sy = oy + v["y"] * scale
+            r = PLAYER_R * scale
+            color = PALETTE[(pid - 1) % len(PALETTE)]
+            if alive:
+                gx2 = sx + math.cos(ang) * (PLAYER_R + 14) * scale
+                gy2 = sy + math.sin(ang) * (PLAYER_R + 14) * scale
+                c.create_line(sx, sy, gx2, gy2, fill="#0d1017", width=max(3, 8 * scale))
+                c.create_line(sx, sy, gx2, gy2, fill=color, width=max(2, 5 * scale))
+                c.create_oval(sx - r, sy - r, sx + r, sy + r, fill=color, outline="#0d1017", width=2)
+                if pid == own:
+                    c.create_oval(sx - r - 3, sy - r - 3, sx + r + 3, sy + r + 3, outline="#ffffff", width=2)
+                if inv and int(now * 6) % 2 == 0:
+                    c.create_oval(sx - r - 6, sy - r - 6, sx + r + 6, sy + r + 6,
+                                  outline="#9fb4ff", dash=(4, 4))
+                bw = 40 * scale
+                frac = max(0.0, hp) / float(MAX_HP)
+                c.create_rectangle(sx - bw / 2, sy - r - 14, sx + bw / 2, sy - r - 8,
+                                   fill="#0d1017", outline="")
+                if frac > 0:
+                    c.create_rectangle(sx - bw / 2, sy - r - 14, sx - bw / 2 + bw * frac, sy - r - 8,
+                                       fill=hp_color(frac), outline="")
+                c.create_text(sx + 1, sy - r - 25, text=name, font=self.f_small, fill="#0d1017")
+                c.create_text(sx, sy - r - 26, text=name, font=self.f_small, fill="#e8ecf4")
+            else:
+                c.create_oval(sx - r, sy - r, sx + r, sy + r, outline="#4a5568", dash=(5, 5))
+                c.create_text(sx, sy + r + 14,
+                              text="возрождение: %d с" % max(1, int(math.ceil(rin))),
+                              font=self.f_small, fill="#8b93a7")
+
+        for brow in snap["b"]:
+            bx, by, owner = brow[0], brow[1], brow[2]
+            wid = brow[3] if len(brow) > 3 else 0
+            wr = (WEAPONS[wid]["r"] if 0 <= wid < len(WEAPONS) else 4) * scale
+            sx = ox + bx * scale
+            sy = oy + by * scale
+            col = PALETTE[(owner - 1) % len(PALETTE)]
+            if wid == 3:
+                c.create_oval(sx - wr - 2, sy - wr - 2, sx + wr + 2, sy + wr + 2,
+                              outline=col, dash=(2, 3))
+            c.create_oval(sx - wr, sy - wr, sx + wr, sy + wr, fill=col, outline="")
+
+        mx, my = self.mouse
+        c.create_oval(mx - 6, my - 6, mx + 6, my + 6, outline="#e8ecf4")
+        for dx1, dy1, dx2, dy2 in ((-12, 0, -4, 0), (4, 0, 12, 0), (0, -12, 0, -4), (0, 4, 0, 12)):
+            c.create_line(mx + dx1, my + dy1, mx + dx2, my + dy2, fill="#e8ecf4")
+
+        own_row = next((r for r in snap["p"] if r[0] == own), None)
+        if own_row is not None:
+            hp = own_row[4]
+            frac = max(0.0, hp) / float(MAX_HP)
+            c.create_rectangle(16, 16, 216, 44, fill="#0d1017", outline="#2a3346")
+            if frac > 0:
+                c.create_rectangle(20, 20, 20 + 192 * frac, 40, fill=hp_color(frac), outline="")
+            c.create_text(116, 30, text="HP %d" % max(0, hp), font=self.f_small, fill="#e8ecf4")
+            spd = own_row[12] if len(own_row) > 12 else 0.0
+            if spd > 0:
+                c.create_text(116, 54, text="Ускорение %d с" % int(math.ceil(spd)),
+                              font=self.f_small, fill=BONUS_SPEED_COLOR)
+            if not own_row[5]:
+                c.create_text(cw / 2, 84, text="Вы подбиты — ждите возрождения",
+                              font=self.f_h, fill=self.danger)
+
+        cur_w = self.keys.get("w", 0)
+        if not 0 <= cur_w < len(WEAPONS):
+            cur_w = 0
+        cd = own_row[11] if own_row is not None and len(own_row) > 11 else 0.0
+        wpx = cw - 16
+        wpy = ch - 40
+        for i in range(len(WEAPONS) - 1, -1, -1):
+            col = "#ffffff" if i == cur_w else self.dim
+            c.create_text(wpx, wpy, text="%d  %s" % (i + 1, WEAPONS[i]["name"]),
+                          anchor="se", font=self.f_small, fill=col)
+            wpy -= 17
+        wcd = WEAPONS[cur_w]["cd"]
+        frac = 1.0 - min(1.0, cd / wcd) if wcd > 0 else 1.0
+        bar_w = 120.0
+        c.create_rectangle(wpx - bar_w, wpy - 9, wpx, wpy - 3, fill="#0d1017", outline="#2a3346")
+        if frac > 0:
+            c.create_rectangle(wpx - bar_w, wpy - 9, wpx - bar_w + bar_w * frac, wpy - 3,
+                               fill=self.accent if frac >= 1.0 else "#ffd54f", outline="")
+
+        rows = sorted(snap["p"], key=lambda r: (-r[6], r[0]))
+        c.create_text(cw - 16, 16, text="СЧЁТ  (до %d побед)" % WIN_KILLS,
+                      anchor="ne", font=self.f_small, fill=self.dim)
+        for i, r in enumerate(rows):
+            col = "#ffffff" if r[0] == own else PALETTE[(r[0] - 1) % len(PALETTE)]
+            c.create_text(cw - 16, 40 + i * 20, text="%s   %d : %d" % (r[10], r[6], r[7]),
+                          anchor="ne", font=self.f_small, fill=col)
+
+        zc = len(snap.get("z") or [])
+        if zc:
+            zn = int(snap.get("znext") or 0)
+            zmsg = "Зомби: %d · волна ×2 через %d с" % (zc, zn) if zn else "Зомби: %d" % zc
+            c.create_text(cw / 2, 44, text=zmsg, font=self.f_small, fill=ZOMBIE_COLOR)
+
+        if self.mode == "host" and snap.get("n", 0) < 2:
+            c.create_text(cw / 2, 20,
+                          text="Карта «%s» · ждём игроков… адрес:  %s" % (self.map_name, self.host_addr),
+                          font=self.f_base, fill=self.accent2)
+        elif self.mode == "client" and snap.get("n", 0) < 2:
+            c.create_text(cw / 2, 20,
+                          text="Карта «%s» · ждём остальных игроков…" % self.map_name,
+                          font=self.f_base, fill=self.accent2)
+
+        c.create_text(16, ch - 14, anchor="sw",
+                      text="WASD — движение · ЛКМ/пробел — огонь · 1–4 — оружие · Esc — пауза · F11 — весь экран",
+                      font=self.f_small, fill=self.dim)
+
+        winner = snap.get("winner") or ""
+        if winner:
+            c.create_rectangle(0, ch / 2 - 80, cw, ch / 2 + 80, fill="#0d1017",
+                               stipple="gray50", outline="")
+            c.create_text(cw / 2, ch / 2 - 16, text="ПОБЕДА: %s" % winner,
+                          font=self.f_big, fill="#ffd54f")
+            c.create_text(cw / 2, ch / 2 + 32,
+                          text="Новый раунд через %d с" % int(math.ceil(snap.get("rin", 0))),
+                          font=self.f_base, fill=self.dim)
+
+    def _draw_pause(self, cw, ch):
+        c = self.canvas
+        c.create_rectangle(0, 0, cw, ch, fill="#0d1017", stipple="gray50", outline="")
+        cx = cw / 2.0
+        cy = ch / 2.0
+        c.create_text(cx, cy - 110, text="ПАУЗА", font=self.f_big, fill="#e8ecf4")
+        c.create_text(cx, cy - 58, text="Матч по сети продолжается — вы уязвимы!",
+                      font=self.f_base, fill=self.dim)
+        self._pause_btns = []
+        buttons = [
+            ("Продолжить  (Esc)", "resume", "#223047", "#e8ecf4"),
+            ("Выйти в меню", "quit", "#7f1d1d", "#fecaca"),
+        ]
+        for i, (label, action, bg, fg) in enumerate(buttons):
+            bw, bh = 300, 52
+            x1 = cx - bw / 2
+            y1 = cy - bh / 2 + i * 72
+            x2 = cx + bw / 2
+            y2 = y1 + bh
+            c.create_rectangle(x1, y1, x2, y2, fill=bg, outline="#3d4b6e")
+            c.create_text(cx, y1 + bh / 2, text=label, font=self.f_base, fill=fg)
+            self._pause_btns.append((x1, y1, x2, y2, action))
+
+    def _on_close(self):
+        self._stop_net()
+        self.root.destroy()
+
+
+# ----------------------------- самопроверка ---------------------------------
+
+def _report(cond, label):
+    print(("  OK    " if cond else "  FAIL  ") + label)
+    return bool(cond)
+
+
+def run_selftest():
+    print("Самопроверка симуляции (без окна):")
+    ok = True
+
+    sim = Sim()
+    a = sim.add_player("Атакующий", 10000.0)
+    b = sim.add_player("Цель", 10000.0)
+    pa = sim.players[a]
+    pb = sim.players[b]
+    pa["x"], pa["y"] = 500.0, 360.0
+    pb["x"], pb["y"] = 700.0, 360.0
+    sim.inputs[a] = {"u": 0, "d": 0, "l": 0, "r": 0, "s": 1, "aim": 0.0}
+    sim.inputs[b] = {}
+    t = 10000.0
+    hit = dead = kills_ok = back = False
+    for _i in range(1500):
+        sim.step(t, TICK)
+        t += TICK
+        if not hit and pb["hp"] < MAX_HP:
+            hit = True
+        if not dead and not pb["alive"]:
+            dead = True
+            kills_ok = pa["kills"] == 1 and pb["deaths"] == 1
+        if dead and pb["alive"] and pb["hp"] == MAX_HP:
+            back = True
+            break
+    ok &= _report(hit, "пуля летит и наносит урон")
+    ok &= _report(dead, "игрок погибает после попаданий")
+    ok &= _report(kills_ok, "очки начисляются (убийство/смерть)")
+    ok &= _report(back, "возрождение возвращает в бой с полным здоровьем")
+
+    sim2 = Sim()
+    c = sim2.add_player("Бегун", 10000.0)
+    pc = sim2.players[c]
+    pc["x"], pc["y"] = 150.0, 200.0
+    sim2.inputs[c] = {"r": 1, "aim": 0.0}
+    for i in range(120):
+        sim2.step(10000.0 + i * TICK, TICK)
+    ok &= _report(pc["x"] <= 226.0, "стены останавливают движение")
+
+    maps_ok = True
+    for mi in range(len(MAPS)):
+        simx = Sim(mi)
+        for sx, sy in MAPS[mi]["spawns"]:
+            if simx.point_in_wall(sx, sy, PLAYER_R):
+                maps_ok = False
+    ok &= _report(maps_ok, "точки появления свободны на всех картах")
+
+    sim3 = Sim()
+    g = sim3.add_player("Стрелок", 10000.0)
+    sim3.inputs[g] = {"s": 1, "aim": 0.0, "w": 2}
+    sim3.step(10000.0, TICK)
+    ok &= _report(len(sim3.bullets) >= 5, "дробовик стреляет веером пуль")
+
+    sim3.bullets.clear()
+    sim3.inputs[g] = {"s": 1, "aim": 0.0, "w": 0}
+    sim3.step(10001.0, TICK)
+    ok &= _report(len(sim3.bullets) == 1, "смена оружия применяется")
+
+    sim4 = Sim()
+    h = sim4.add_player("Жертва", 10000.0)
+    ph = sim4.players[h]
+    ph["x"], ph["y"] = 400.0, 360.0
+    sim4.inputs[h] = {}
+    t4 = 10000.0
+    zspawned = zatck = False
+    for _i in range(600):
+        sim4.step(t4, TICK)
+        t4 += TICK
+        if sim4.zombies:
+            zspawned = True
+        if zspawned and ph["hp"] < MAX_HP:
+            zatck = True
+            break
+    ok &= _report(zspawned, "зомби появляются на карте")
+    ok &= _report(zatck, "зомби догоняют и атакуют игрока")
+    zcount = len(sim4.zombies)
+    sim4.wave_at = t4 - 0.1
+    sim4.step(t4, TICK)
+    ok &= _report(len(sim4.zombies) == min(zcount * 2, ZOMBIE_CAP),
+                  "ряды зомби удваиваются по таймеру")
+
+    sim5 = Sim()
+    sh = sim5.add_player("Стрелок", 10000.0)
+    psh = sim5.players[sh]
+    psh["x"], psh["y"] = 400.0, 360.0
+    psh["invuln_until"] = 1e18
+    sim5.inputs[sh] = {"s": 1, "aim": 0.0}
+    t5 = 10000.0
+    sim5.step(t5, TICK)
+    for zid in list(sim5.zombies)[1:]:
+        sim5.zombies.pop(zid, None)
+    zt = next(iter(sim5.zombies.values()))
+    zhp0 = zt["hp"]
+    zhit = False
+    for _i in range(120):
+        zt["x"], zt["y"] = 500.0, 360.0
+        zt["target"] = sh
+        sim5.step(t5, TICK)
+        t5 += TICK
+        cur = sim5.zombies.get(zt["id"])
+        if cur is None or cur["hp"] < zhp0:
+            zhit = True
+            break
+    ok &= _report(zhit, "выстрелы ранят зомби")
+
+    sim6 = Sim()
+    spots_ok = (
+        len(sim6.bonuses) == 2
+        and all(bn["x"] is not None for bn in sim6.bonuses.values())
+        and all(
+            not sim6.point_in_wall(bn["x"], bn["y"], PLAYER_R)
+            for bn in sim6.bonuses.values()
+        )
+    )
+    ok &= _report(spots_ok, "бонусы появляются в случайных местах")
+
+    sim7 = Sim()
+    m7 = sim7.add_player("Раненый", 10000.0)
+    pm7 = sim7.players[m7]
+    pm7["x"], pm7["y"] = 400.0, 360.0
+    pm7["hp"] = 40
+    med = sim7.bonuses["med"]
+    med["x"], med["y"] = 400.0, 360.0
+    sim7.bonuses["speed"]["x"] = None
+    sim7.bonuses["speed"]["respawn_at"] = 1e18
+    sim7.step(10000.0, TICK)
+    ok &= _report(pm7["hp"] == MAX_HP and med["x"] is None,
+                  "аптечка лечит и исчезает с карты")
+    t7 = 10000.0 + TICK
+    while t7 < 10000.0 + BONUS_RESPAWN + 1.0:
+        sim7.zombies.clear()
+        sim7.step(t7, TICK)
+        t7 += TICK
+    far = med["x"] is not None and (med["x"] - 400.0) ** 2 + (med["y"] - 360.0) ** 2 > 100.0 ** 2
+    ok &= _report(far, "подобранный бонус появляется в новом месте")
+
+    sim8 = Sim()
+    s8 = sim8.add_player("Спринтер", 10000.0)
+    ps8 = sim8.players[s8]
+    ps8["x"], ps8["y"] = 300.0, 360.0
+    sim8.inputs[s8] = {"r": 1, "aim": 0.0}
+    for bn in sim8.bonuses.values():
+        bn["x"] = None
+        bn["respawn_at"] = 1e18
+    t8 = 10000.0
+    for _i in range(30):
+        sim8.step(t8, TICK)
+        t8 += TICK
+    d0 = ps8["x"] - 300.0
+    ps8["speed_until"] = t8 + 5.0
+    x_before = ps8["x"]
+    for _i in range(30):
+        sim8.step(t8, TICK)
+        t8 += TICK
+    ok &= _report(ps8["x"] - x_before > d0 * 1.2, "ускорение временно повышает скорость")
+
+    snap = sim.snapshot(a, t)
+    data = json.loads(json.dumps(snap))
+    ok &= _report(len(data["p"]) >= 2 and isinstance(data["b"], list)
+                  and isinstance(data.get("bn"), list) and data["you"] == a,
+                  "состояние передаётся через сеть (JSON)")
+    return ok
+
+
+def run_net_selftest():
+    print("Самопроверка сети (локальный сервер):")
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    hs = HostServer(port)
+    try:
+        hs.start()
+    except OSError:
+        print("  FAIL  не удалось открыть тестовый порт")
+        return False
+
+    ok = True
+    try:
+        cl = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+        cl.settimeout(3.0)
+        buf = b""
+
+        def read_msg():
+            nonlocal buf
+            while b"\n" not in buf:
+                chunk = cl.recv(4096)
+                if not chunk:
+                    raise OSError("соединение закрыто")
+                buf += chunk
+            line, buf = buf.split(b"\n", 1)
+            return json.loads(line.decode("utf-8"))
+
+        cl.sendall((json.dumps({"t": "n", "name": "Тест"}) + "\n").encode("utf-8"))
+        welcome = read_msg()
+        ok &= _report(welcome.get("t") == "w" and isinstance(welcome.get("you"), int),
+                      "сервер принимает игрока")
+        you = welcome.get("you")
+        cl.sendall((json.dumps({"t": "i", "k": {"r": 1, "s": 1, "aim": 0.0}}) + "\n").encode("utf-8"))
+        saw_state = saw_self = moved = False
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not (saw_state and saw_self and moved):
+            msg = read_msg()
+            if msg.get("t") != "s":
+                continue
+            saw_state = True
+            for row in msg["p"]:
+                if row[0] == you:
+                    saw_self = True
+                    if row[1] > 120.0:
+                        moved = True
+        ok &= _report(saw_state and saw_self, "клиент получает состояние матча")
+        ok &= _report(moved, "управление игрока влияет на позицию")
+        cl.sendall((json.dumps({"t": "i", "k": {"w": 3}}) + "\n").encode("utf-8"))
+        wset = False
+        deadline2 = time.time() + 2.0
+        while time.time() < deadline2 and not wset:
+            with hs.lock:
+                wp = hs.sim.players.get(you)
+                wset = bool(wp) and wp["w"] == 3
+            time.sleep(0.05)
+        ok &= _report(wset, "выбор оружия передаётся по сети")
+        cl.close()
+    except (OSError, ValueError) as exc:
+        print("  FAIL  сетевая ошибка: %s" % exc)
+        ok = False
+    finally:
+        hs.close()
+    return ok
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    if "--selftest" in sys.argv[1:]:
+        ok = run_selftest()
+        ok = run_net_selftest() and ok
+        print("Итог: " + ("все проверки пройдены" if ok else "ЕСТЬ ОШИБКИ"))
+        sys.exit(0 if ok else 1)
+    if tk is None:
+        print("Не найден Tkinter (графика Python).")
+        print("Windows/macOS: переустановите Python с python.org, отметив компонент tcl/tk.")
+        print("Linux (Ubuntu/Debian): sudo apt install python3-tk")
+        sys.exit(1)
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
